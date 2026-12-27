@@ -253,55 +253,61 @@ def warm_once(cfg):
     find_new_codes(seen, max_age=7200)  # 基线：先把缓存里旧code全部排除
     log(f"基线旧code数={len(seen)}")
     base_wins = all_win_ids()
-    for pair in MENU_PAIRS:
-        # 关掉此前点出的残留 webview（会盖住 OA 挡点击）
-        for w in all_win_ids() - base_wins - {oa}:
-            sh(f"wmctrl -i -c {w}", 5)
-        time.sleep(0.5)
-        click_menu_click(oa, pair)
-        log(f"已点菜单 {pair}，轮询新code（缓存写入有延迟，最多150秒）…")
-        t0 = time.time()
-        got = None
-        while time.time() - t0 < 150:
-            time.sleep(15)
-            news = find_new_codes(seen, max_age=240)
-            if news:
-                got = news[0]
-                break
-        if not got:
-            log("本轮没等到新code，换下一组坐标")
-            continue
-        r = partner_exchange(cfg, got)
-        msg = str(r.get("msg", ""))[:120]
-        data = r.get("data") or {}
-        oid = ""
-        if isinstance(data, dict):
-            oid = data.get("openId") or data.get("openid") or ""
-        log(f"code={got[:10]}… weChatPartner: code={r.get('code')} msg={msg} "
-            f"data_keys={list(data) if isinstance(data, dict) else data}")
-        if r.get("code") == 0:
-            if oid:
-                update_cfg_openid(oid)
-            log("焐热成功（openId缓存已热）")
-            mint_and_save(cfg)
-            return True
-        # 交换报"授权失败"多半是 webview 前端JS已消费code（缓存即已热）→ 直接试铸验证
-        if mint_and_save(cfg):
-            log("（code已被前端JS消费，缓存已由JS焐热，铸token接管成功）")
-            return True
-        # 首枚失败（可能已消费）→ 把轮询期捞到的其余新码也试一遍
+    try:
+        for pair in MENU_PAIRS:
+            # 关掉此前点出的残留 webview（会盖住 OA 挡点击）
+            for w in all_win_ids() - base_wins - {oa}:
+                sh(f"wmctrl -i -c {w}", 5)
+            time.sleep(0.5)
+            click_menu_click(oa, pair)
+            log(f"已点菜单 {pair}，轮询新code（缓存写入有延迟，最多150秒）…")
+            t0 = time.time()
+            got = None
+            while time.time() - t0 < 150:
+                time.sleep(15)
+                news = find_new_codes(seen, max_age=240)
+                if news:
+                    got = news[0]
+                    break
+            if not got:
+                log("本轮没等到新code，换下一组坐标")
+                continue
+            r = partner_exchange(cfg, got)
+            msg = str(r.get("msg", ""))[:120]
+            data = r.get("data") or {}
+            oid = ""
+            if isinstance(data, dict):
+                oid = data.get("openId") or data.get("openid") or ""
+            log(f"code={got[:10]}… weChatPartner: code={r.get('code')} msg={msg} "
+                f"data_keys={list(data) if isinstance(data, dict) else data}")
+            if r.get("code") == 0:
+                if oid:
+                    update_cfg_openid(oid)
+                log("焐热成功（openId缓存已热）")
+                mint_and_save(cfg)
+                return True
+            # 交换报"授权失败"多半是 webview 前端JS已消费code（缓存即已热）→ 直接试铸验证
+            if mint_and_save(cfg):
+                log("（code已被前端JS消费，缓存已由JS焐热，铸token接管成功）")
+                return True
+            # 首枚失败（可能已消费）→ 把轮询期捞到的其余新码也试一遍
             for extra in find_new_codes(seen, max_age=240):
-                r = partner_exchange(cfg, extra)
-                if r.get("code") == 0:
+                r2 = partner_exchange(cfg, extra)
+                if r2.get("code") == 0:
                     log(f"备用码 {extra[:10]}… 交换成功")
-                    data = r.get("data") or {}
-                    oid = (data.get("openId") or data.get("openid") or "") if isinstance(data, dict) else ""
-                    if oid:
-                        update_cfg_openid(oid)
+                    data2 = r2.get("data") or {}
+                    oid2 = (data2.get("openId") or data2.get("openid") or "") if isinstance(data2, dict) else ""
+                    if oid2:
+                        update_cfg_openid(oid2)
                     mint_and_save(cfg)
                     return True
-    log("本轮焐热失败")
-    return False
+        log("本轮焐热失败")
+        return False
+    finally:
+        # 收尾：关闭本轮点出的 webview 窗口，防止标签页越积越多
+        time.sleep(1)
+        for w in all_win_ids() - base_wins - {oa}:
+            sh(f"wmctrl -i -c {w}", 5)
 
 
 def mint_and_save(cfg):
