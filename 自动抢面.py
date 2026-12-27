@@ -10,6 +10,7 @@
     python3 自动抢面.py --run --burst 55     # 冲刺模式：高频扫 55 秒后退出（供 cron 每分钟拉起）
     python3 自动抢面.py --orders             # 查看已有订单
     python3 自动抢面.py --token-test         # 只验证 token 是否有效
+ python3 自动抢面.py --pay-pending        # 列出并自动支付未支付订单
 
 依赖：仅 Python3 标准库。
 """
@@ -459,6 +460,19 @@ class Api:
             },
         )
 
+    def pay_order(self, cfg, orderno, online=False):
+        """支付订单。online=False 走免密/余额通道；True 会返回微信JSAPI参数（需真实付款）"""
+        payload = {
+            "centerId": cfg["centerId"],
+            "emplyeeid": cfg["employeeid"],  # 前端原始字段名就少个 l，照抄
+            "orderno": orderno,
+            "openid": cfg.get("openId", ""),
+        }
+        if online:
+            payload["payType"] = 1
+            payload["weChatCode"] = "ID_Deposit"
+        return self._call("/orderFood/payOrderList", payload)
+
 
 # ---------------------------------------------------------------- 业务逻辑
 
@@ -536,7 +550,7 @@ def scan_day(api, cfg, day, quiet=False):
 
 
 def already_ordered_this_period(dishes):
-    """部分学校规则：同一时段已订过任意菜品，就必须先退餐才能重订（由配置 refund_before_grab 控制）"""
+    """部分学校规则：同一时段已订过任意菜品，必须先退餐才能改订（由配置 refund_before_grab 控制）"""
     return [d for d in dishes if int(d.get("ordercount") or 0) > 0]
 
 
@@ -552,6 +566,75 @@ def find_my_order_record(api, cfg, day):
             continue
         return r
     return None
+
+
+def pay_pending_orders(api, cfg, reason=""):
+    """把"未支付"订单尝试自动支付掉（0元/余额单服务端直接标记；
+    若接口回 JSAPI 参数说明要真实微信付款，只能告警人工）。返回处理成功数。"""
+    try:
+        recs = api.order_menus(cfg, size=30)
+        orders = api.orders(cfg, size=20)
+    except TokenExpired:
+        raise
+    except Exception as e:  # noqa: BLE001
+        log(f"[支付] 查询订单失败：{e}")
+        return 0
+    on = {o.get("id"): o.get("orderno") for o in orders if o.get("id")}
+    pend = {}
+    for r in recs:
+        if str(r.get("payflag")) == "1":
+            continue
+        if str(r.get("orderstatus")) not in ("0", "None", ""):
+            continue
+        od = on.get(r.get("orderid"))
+        if od:
+            pend[od] = r.get("dishesname") or ""
+    if not pend:
+        return 0
+    done = 0
+    for od, nm in pend.items():
+        for online in (False, True):
+            try:
+                pr = api.pay_order(cfg, od, online=online)
+            except TokenExpired:
+                raise
+            except Exception as e:  # noqa: BLE001
+                log(f"[支付] payOrderList {od} 异常：{e}")
+                break
+            data = pr.get("data")
+            if pr.get("code") == 0 and isinstance(data, dict) and (data.get("appId") or data.get("package")):
+                log(f"[支付] 订单 {od}「{nm}」需要真实微信支付，脚本无法代付")
+                notify("订单需手动付款", f"「{nm}」订单 {od} 需实际支付，请尽快到微信订餐页付款，否则可能被取消")
+                break
+            if pr.get("code") == 0:
+                done += 1
+                log(f"[支付] ✅ 订单 {od}「{nm}」已支付（{reason}）")
+                break
+            log(f"[支付] {od} {'在线' if online else '免密'}通道回：{pr.get('msg')}"
+                + ("，改试在线支付" if not online else "，放弃"))
+    return done
+
+
+def check_new_order_paid(api, cfg, orderno, day, name):
+    """下单成功后复核支付状态；未支付则自动补付，仍不行就告警"""
+    try:
+        orders = api.orders(cfg, size=5)
+        oid = next((o.get("id") for o in orders if o.get("orderno") == orderno), "")
+        if not oid:
+            return
+        recs = api.order_menus(cfg, size=15)
+        mine = [x for x in recs if x.get("orderid") == oid]
+        if mine and any(str(x.get("payflag")) != "1" for x in mine):
+            log("⚠ 新订单处于未支付状态，尝试自动支付…")
+            pay_pending_orders(api, cfg, "新单补付")
+            recs2 = api.order_menus(cfg, size=15)
+            still = [x for x in recs2 if x.get("orderid") == oid and str(x.get("payflag")) != "1"]
+            if still:
+                notify("订单未支付", f"{day}「{name}」订单 {orderno} 仍待支付，请到微信订餐页手动付款！")
+    except TokenExpired:
+        raise
+    except Exception as e:  # noqa: BLE001
+        log(f"⚠ 支付状态复核失败（不影响下单结果）：{e}")
 
 
 def do_order(api, cfg, day, dish, restore=None):
@@ -570,12 +653,30 @@ def do_order(api, cfg, day, dish, restore=None):
         return False
     if r.get("code") == 0:
         orderno = (r.get("data") or {}).get("orderno", "")
+        check_new_order_paid(api, cfg, orderno, day, name)
         notify("抢面成功", f"{day} {PERIOD_NAMES[cfg['ordertype']]}「{name}」订单号 {orderno}")
         return True
     msg = r.get("msg") or ""
     log(f"× 下单失败：{msg}")
     if "未支付订单" in msg:
-        log("  提示：存在未支付订单挡住了，需要先在订餐页处理掉该订单。")
+        log("  存在未支付订单挡路，尝试自动支付清障…")
+        if pay_pending_orders(api, cfg, "清障"):
+            log("  清障成功，重试下单…")
+            try:
+                r = api.submit(cfg, [item], round(price, 2))
+                if r.get("code") == 0:
+                    orderno = (r.get("data") or {}).get("orderno", "")
+                    check_new_order_paid(api, cfg, orderno, day, name)
+                    notify("抢面成功", f"{day} {PERIOD_NAMES[cfg['ordertype']]}「{name}」订单号 {orderno}（清障后补单）")
+                    return True
+                log(f"× 清障后重试仍失败：{r.get('msg')}")
+            except TokenExpired:
+                raise
+            except Exception as e:  # noqa: BLE001
+                log(f"× 清障后重试异常：{e}")
+        else:
+            log("  未支付订单无法自动处理，需要人工到订餐页付款。")
+            notify("下单被未支付订单挡住", f"{day}「{name}」：{msg}")
     rollback(api, cfg, day, restore)
     return False
 
@@ -870,6 +971,7 @@ def main():
     g.add_argument("--token-test", action="store_true", help="只验证 token 是否有效")
     g.add_argument("--grab-token", action="store_true", help="从剪贴板读取 token 并写入配置")
     g.add_argument("--mint", action="store_true", help="立即尝试用 openId 铸新 token（探测缓存冷热）")
+    g.add_argument("--pay-pending", action="store_true", help="列出并尝试自动支付未支付订单")
     ap.add_argument("--burst", type=float, default=0, help="冲刺秒数：高频扫这么久就退出（cron 模式用）")
     ap.add_argument("--once", action="store_true", help="配合 --run，只扫一轮就退出")
     ap.add_argument("--days", type=int, help="覆盖 scan_max_days（最远探测天数）")
@@ -892,6 +994,11 @@ def main():
         cfg["_force_boost"] = True
 
     api = Api(cfg)
+
+    if args.pay_pending:
+        n = pay_pending_orders(api, cfg, "手动")
+        log(f"--pay-pending 完成：处理掉 {n} 笔未支付订单" if n else "--pay-pending：当前没有需要支付的未支付订单")
+        return
 
     if args.mint:
         st = load_state()
