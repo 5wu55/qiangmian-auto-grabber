@@ -15,3 +15,4 @@ __pycache__/
 焐热截图/
 status.txt
 .env
+push_to_github.ps1
