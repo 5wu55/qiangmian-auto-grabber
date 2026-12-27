@@ -1,0 +1,17 @@
+# 真实配置与敏感/运行时文件一律不入库
+订餐配置.json
+抢面状态.json
+告警记录.json
+*.log
+*.log.*
+*日志.txt
+*日志.txt.1
+*运行.log
+*stdout.log
+nohup*.out
+token测试状态.json
+__pycache__/
+*.pyc
+焐热截图/
+status.txt
+.env

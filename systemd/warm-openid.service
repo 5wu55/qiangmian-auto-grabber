@@ -1,0 +1,15 @@
+[Unit]
+Description=自动焐热 openId 守护（操作微信 GUI 触发 OAuth + 自铸 token）
+Requires=wechat-session.service
+After=wechat-session.service qiangmian.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/qiangmian
+Environment=DISPLAY=:99
+ExecStart=/usr/bin/python3 /opt/qiangmian/焐热openId.py --loop
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target
